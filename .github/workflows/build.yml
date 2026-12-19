@@ -1,103 +1,108 @@
-name: Extract and Build Project
+name: Build APK
 
 on:
   push:
-    branches: [main, master]
-  workflow_dispatch:
-
-permissions:
-  contents: read
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:   # تشغيل يدوي من زر "Run workflow"
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 40
     steps:
-      - name: Download repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y unzip zip p7zip-full \
-            build-essential pkg-config
-
-      - name: Extract ZIP files
-        run: |
-          mkdir -p extracted
-
-          find . -type f -iname "*.zip" \
-            -not -path "./extracted/*" \
-            -print0 | while IFS= read -r -d '' file; do
-
-              echo "Extracting: $file"
-
-              folder="extracted/$(basename "$file" .zip)"
-              mkdir -p "$folder"
-
-              unzip -oq "$file" -d "$folder"
-          done
-
-      - name: Find project files
-        run: |
-          echo "Project files:"
-          find . -maxdepth 6 -type f \
-            \( -name "gradlew" \
-            -o -name "settings.gradle" \
-            -o -name "settings.gradle.kts" \
-            -o -name "Cargo.toml" \
-            -o -name "project.godot" \)
-
-      - name: Set up Java
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: 17
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # مشغّل GitHub فيه Android SDK جاهز، لا حاجة لـ setup-android
+      - name: Accept Android SDK licenses
+        continue-on-error: true
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Install SDK platform and build-tools
+        continue-on-error: true
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
-          cmdline-tools-version: '16.0'
-          accept-android-sdk-licenses: true
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
+          gradle-version: 8.7
 
-      - name: Build Android Gradle projects
-        shell: bash
+      # --continue: لا يتوقف عند أول فشل، ويجمع كل الأخطاء في تشغيل واحد
+      - name: Build (Debug + Release) and collect all errors
+        id: build
+        continue-on-error: true
         run: |
-          set -e
+          set -o pipefail
+          gradle assembleDebug assembleRelease --continue --stacktrace 2>&1 | tee build.log
 
-          while IFS= read -r -d '' file; do
-            project="$(dirname "$file")"
-
-            if [ -f "$project/app/build.gradle" ] || \
-               [ -f "$project/app/build.gradle.kts" ]; then
-
-              echo "Building Android project: $project"
-
-              cd "$project"
-              chmod +x gradlew
-              ./gradlew assembleDebug
-              cd - >/dev/null
-            fi
-          done < <(find . -name gradlew \
-            -not -path "*/.gradle/*" -print0)
-
-      - name: Collect APK files
+      # يعرض كل الأخطاء في ملخص التشغيل (Summary) وكتعليقات حمراء (Annotations)
+      - name: Show all errors
         if: always()
         run: |
-          mkdir -p output
+          {
+            echo "## نتيجة البناء"
+            echo
+            echo "### أخطاء Kotlin / Java"
+            echo '```'
+            grep -E '^e: |error:' build.log | sort -u || true
+            echo '```'
+            echo
+            echo "### مهام فشلت"
+            echo '```'
+            grep -E 'FAILED|What went wrong' -A3 build.log || true
+            echo '```'
+            echo
+            echo "### تحذيرات (أول 40)"
+            echo '```'
+            grep -E '^w: ' build.log | sort -u | head -40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^e: ' build.log | sort -u | while read -r line; do echo "::error::$line"; done || true
+          echo "=========== كل الأخطاء ==========="
+          grep -E '^e: |error:|FAILED|What went wrong' -A2 build.log || echo "لا توجد أخطاء"
 
-          find . -type f -name "*.apk" \
-            -not -path "./output/*" \
-            -exec cp {} output/ \;
-
-      - name: Upload build results
+      - name: Upload full build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Build-Files
-          path: output/
-          if-no-files-found: warn
+          name: build-log
+          path: build.log
+
+      - name: Upload Gradle reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-reports
+          path: |
+            app/build/reports/**
+          if-no-files-found: ignore
+
+      - name: Upload Debug APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoTranslator-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: ignore
+
+      - name: Upload Release APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoTranslator-release
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: ignore
+
+      # يجعل التشغيل أحمر إن فشل البناء (بعد أن يكون كل شيء قد رُفع وعُرض)
+      - name: Fail if build failed
+        if: steps.build.outcome == 'failure'
+        run: |
+          echo "فشل البناء — راجع تبويب Summary أو ملف build-log"
+          exit 1
