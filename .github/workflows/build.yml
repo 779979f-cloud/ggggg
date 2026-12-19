@@ -1,0 +1,97 @@
+
+name: Extract and Build Project
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip zip p7zip-full \
+            build-essential pkg-config
+
+      - name: Extract ZIP files
+        run: |
+          mkdir -p extracted
+
+          find . -type f -iname "*.zip" \
+            -not -path "./extracted/*" \
+            -print0 | while IFS= read -r -d '' file; do
+
+              echo "Extracting: $file"
+
+              folder="extracted/$(basename "$file" .zip)"
+              mkdir -p "$folder"
+
+              unzip -oq "$file" -d "$folder"
+          done
+
+      - name: Find project files
+        run: |
+          echo "Project files:"
+          find . -maxdepth 6 -type f \
+            \( -name "gradlew" \
+            -o -name "settings.gradle" \
+            -o -name "settings.gradle.kts" \
+            -o -name "Cargo.toml" \
+            -o -name "project.godot" \)
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Build Android Gradle projects
+        shell: bash
+        run: |
+          set -e
+
+          while IFS= read -r -d '' file; do
+            project="$(dirname "$file")"
+
+            if [ -f "$project/app/build.gradle" ] || \
+               [ -f "$project/app/build.gradle.kts" ]; then
+
+              echo "Building Android project: $project"
+
+              cd "$project"
+              chmod +x gradlew
+              ./gradlew assembleDebug
+              cd - >/dev/null
+            fi
+          done < <(find . -name gradlew \
+            -not -path "*/.gradle/*" -print0)
+
+      - name: Collect APK files
+        if: always()
+        run: |
+          mkdir -p output
+
+          find . -type f -name "*.apk" \
+            -not -path "./output/*" \
+            -exec cp {} output/ \;
+
+      - name: Upload build results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Project-Build-Files
+          path: output/
+          if-no-files-found: warn
