@@ -14,6 +14,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # يبحث تلقائياً عن مجلد المشروع (settings.gradle.kts) ولو كان داخل مجلد فرعي،
+      # وإن رُفع المشروع كملف ZIP فيفكّه أولاً
+      - name: Find Gradle project
+        run: |
+          find_settings() { find . -maxdepth 5 \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path './.git/*' | head -1; }
+          S="$(find_settings)"
+          if [ -z "$S" ]; then
+            echo "لم يوجد settings.gradle — أبحث عن ملفات ZIP لفكّها..."
+            find . -maxdepth 3 -name '*.zip' -not -path './.git/*' -print0 | while IFS= read -r -d '' z; do
+              echo "فك: $z"
+              unzip -oq "$z" -d "$(dirname "$z")/_unzipped_$(basename "$z" .zip)" || true
+            done
+            S="$(find_settings)"
+          fi
+          if [ -z "$S" ]; then
+            echo "::error::لم أجد settings.gradle.kts في المستودع. ارفع محتوى المشروع (app/ و settings.gradle.kts ...) داخل المستودع."
+            echo "محتويات المستودع:"; find . -maxdepth 3 -not -path './.git/*' | head -80
+            exit 1
+          fi
+          DIR="$(realpath "$(dirname "$S")")"
+          echo "مجلد المشروع: $DIR"
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -38,6 +61,7 @@ jobs:
       - name: Build (Debug + Release) and collect all errors
         id: build
         continue-on-error: true
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -o pipefail
           gradle assembleDebug assembleRelease --continue --stacktrace 2>&1 | tee build.log
@@ -45,6 +69,7 @@ jobs:
       # يعرض كل الأخطاء في ملخص التشغيل (Summary) وكتعليقات حمراء (Annotations)
       - name: Show all errors
         if: always()
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           {
             echo "## نتيجة البناء"
@@ -73,7 +98,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: ${{ env.PROJECT_DIR }}/build.log
 
       - name: Upload Gradle reports
         if: always()
@@ -81,7 +106,7 @@ jobs:
         with:
           name: gradle-reports
           path: |
-            app/build/reports/**
+            ${{ env.PROJECT_DIR }}/app/build/reports/**
           if-no-files-found: ignore
 
       - name: Upload Debug APK
@@ -89,7 +114,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: VideoTranslator-debug
-          path: app/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: ignore
 
       - name: Upload Release APK
@@ -97,7 +122,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: VideoTranslator-release
-          path: app/build/outputs/apk/release/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
           if-no-files-found: ignore
 
       # يجعل التشغيل أحمر إن فشل البناء (بعد أن يكون كل شيء قد رُفع وعُرض)
